@@ -343,3 +343,88 @@ class References(unittest.TestCase):
             self.assertEqual(
                 references.scan(d, commit, reversed(original["manifest"])), original
             )
+
+
+class ExplicitRange(unittest.TestCase):
+    def test_independent_tail(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "note.md").write_text("MAP 1.1 through MAP 1.3. MAP 1.3")
+            commit = References.snapshot(root, "note.md")
+            index = references.scan(root, commit)
+            self.assertEqual(
+                [h["column"] for h in index["hits"] if h["status"] == "resolved"],
+                [26],
+            )
+            self.assertEqual([h["column"] for h in index["hits"]], [1, 17, 26])
+            self.assertEqual(index["hits"][2]["target"], "MAP 1.3")
+            self.assertEqual(index["inverse"]["MAP 1.1"], [])
+            self.assertEqual(index["inverse"]["MAP 1.3"], [2])
+            self.assertEqual(
+                [(h["column"], h["kind"], h["status"], h["target"]) for h in index["hits"][:2]],
+                [(1, "range", "range", None), (17, "range", "range", None)],
+            )
+
+    def test_independent_before(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "note.md").write_text("MAP 1.3. MAP 1.1 through MAP 1.3")
+            report = references.scan(root, References.snapshot(root, "note.md"))
+            resolved = [h["column"] for h in report["hits"] if h["status"] == "resolved"]
+            self.assertEqual(resolved, [1])
+            self.assertEqual(report["inverse"]["MAP 1.3"], [0])
+
+    def test_range_boundaries(self):
+        ids = extract.expected()
+        r, s = "range", "resolved"
+        cases = [
+            ("MAP 1.1-1.3", [r, "review"]),
+            ("MAP 1.1-1.3. MAP 1.3", [r, "review", s]),
+            ("MAP 1.1 to 1.3, see MAP 1.3", [r, "review", s]),
+            ("MAP 1.1 and MAP 1.3", [s, s]),
+            ("MAP 1.3. MAP 1.3", [s, s]),
+            ("MAP 1.1 to MAP 1.2 to MAP 1.3", [r, r, r]),
+            ("MAP 1.1-MAP 1.2 and MANAGE 1.1 to MANAGE 1.2", [r] * 4),
+            ("map_1.1\tTo\tMaP-1.3", [r, r]),
+            ("MAP 1.1–MAP 1.3", [r, r]),
+            ("MAP 1 through MAP 3", [r, r]),
+            ("MAP 1 to MAP 1.3", [r, r]),
+            ("GOVERN 6.2 through MAP 1.1", [r, r]),
+            ("- MAP 1.3", [s]),
+            ("According to MAP 1.3", [s]),
+            ("MAP 1.1 to MAP 8.9", [r, "unknown"]),
+            ("MAP 1.1 to MAP 01.3", [r, "malformed"]),
+            ("MAP 8.9, MAP 01.3", ["unknown", "malformed"]),
+            ("MAP 1.1 through\nMAP 1.3", [s, s]),
+            ("**MAP 1.1** through **MAP 1.3**", [s, s]),
+            ("`MAP 1.1` to `MAP 1.3`", [s, s]),
+            ("MAP 1.1\u00a0through\u00a0MAP 1.3", [r, s]),
+            ("MAP 1.1\u2014MAP 1.3", [s, s]),
+        ]
+        for text, states in cases:
+            with self.subTest(text=text):
+                hits = [row for line in text.splitlines() for row in references.matches(line, ids)]
+                self.assertEqual([row[5] for row in hits], states)
+
+    def test_range_audit_and_migration(self):
+        keys = ("MAP 1.1", "MAP 1.3")
+        records = corpus(*keys)
+        for tail, resolved in [("", 0), (". MAP 1.3", 1)]:
+            with self.subTest(tail=tail), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                (root / "note.md").write_text("MAP 1.1 through MAP 1.3" + tail)
+                commit = References.snapshot(root, "note.md")
+                report = references.audit(root, commit, commit)
+                self.assertEqual(report["summary"]["all_candidates"]["occurrences"], 2 + resolved)
+                self.assertEqual(report["summary"]["resolved"]["occurrences"], resolved)
+                self.assertEqual(report["legacy"]["totals"]["occurrences"], 2 + resolved)
+                audit = references.report(report).split("## Audit queue\n", 1)[1].splitlines()
+                self.assertEqual([row.split("]")[0] for row in audit if row.startswith("- [")],
+                                 ["- [note.md:1:1", "- [note.md:1:17"])
+                groups = [dict(old=[k], new=[k], reason="control") for k in keys]
+                for group in groups:
+                    group["evidence"] = compare.binding_for(group, records, records)
+                result = compare.migration(records, records, report, groups)
+                self.assertEqual(result["totals"], {"identical": 2})
+                self.assertEqual([g["references"] for g in result["groups"]],
+                                 [{"MAP 1.1": 0}, {"MAP 1.3": resolved}])

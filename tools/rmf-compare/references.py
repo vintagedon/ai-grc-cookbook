@@ -45,6 +45,7 @@ FORMATS = {".md", ".json", ".yaml", ".yml"}
 
 
 def matches(line, ids):
+    range_start_end = None
     for m in TOKEN.finditer(line):
         fn, num = m[1].upper(), m[2]
         level = "function" if not num else "subcategory" if "." in num else "category"
@@ -56,8 +57,16 @@ def matches(line, ids):
             style = state = "ambiguous"
         if num and not re.fullmatch(r"[1-9]\d*(?:\.[1-9]\d*)?", num):
             state = "malformed"
-        if num and RANGE.match(after):
+        # Bind only the adjacent right endpoint. A list marker, prose or
+        # intervening shorthand must not consume an independent citation.
+        opens_range = num and RANGE.match(after)
+        if opens_range or (
+            range_start_end is not None
+            and state == "resolved"
+            and re.fullmatch(r"[ \t]*(?:through|to|[-–])[ \t]*", line[range_start_end:m.start()], re.I)
+        ):
             state = style = "range"
+        range_start_end = m.end() if opens_range else None
         yield m.start() + 1, m[0], label, level, style, state
         if num:
             offset = m.end()
